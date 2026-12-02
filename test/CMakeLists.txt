@@ -1,5 +1,6 @@
 add_test_executables(
   url-to-ascii.c
+  url-to-unicode.c
   LINK
     idna::<TYPE>
 )
