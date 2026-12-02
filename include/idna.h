@@ -46,6 +46,23 @@ extern "C" {
 IDNA_EXPORT int
 idna_url_to_ascii(utf8_string_view_t domain, utf8_string_t *result);
 
+/**
+ * Converts a domain to its Unicode form as a URL parser needs it, appending it
+ * to `result`.
+ *
+ * This is Unicode ToUnicode with the same flags as `idna_url_to_ascii()`, and a
+ * domain for which UTS #46 records an error is likewise rejected by returning
+ * -1 rather than converted as far as is possible. A domain therefore converts
+ * to Unicode exactly when it converts to ASCII.
+ *
+ * Returns 0 on success and -1 if the domain cannot be converted, for the same
+ * reasons as `idna_url_to_ascii()`.
+ *
+ * https://www.unicode.org/reports/tr46/#ToUnicode
+ */
+IDNA_EXPORT int
+idna_url_to_unicode(utf8_string_view_t domain, utf8_string_t *result);
+
 #ifdef __cplusplus
 }
 #endif

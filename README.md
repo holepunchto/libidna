@@ -1,6 +1,6 @@
 # libidna
 
-Unicode IDNA compatibility processing in C, as specified by [UTS #46](https://www.unicode.org/reports/tr46). Converts a domain name to the ASCII form that DNS carries, mapping and normalizing it and encoding each label with [Punycode](https://github.com/holepunchto/libpunycode) as needed.
+Unicode IDNA compatibility processing in C, as specified by [UTS #46](https://www.unicode.org/reports/tr46). Converts a domain name to the ASCII form that DNS carries, mapping and normalizing it and encoding each label with [Punycode](https://github.com/holepunchto/libpunycode) as needed, or to the Unicode form that is shown to people.
 
 ## Usage
 
@@ -21,7 +21,7 @@ utf8_string_destroy(&result);
 
 See [`include/idna.h`](include/idna.h) for the public API.
 
-Only nontransitional ToASCII is provided, with the flags that a URL parser needs: CheckBidi and CheckJoiners set to true and UseSTD3ASCIIRules, CheckHyphens, VerifyDnsLength, Transitional_Processing, and IgnoreInvalidPunycode all set to false.
+Only ToUnicode and nontransitional ToASCII are provided, with the flags that a URL parser needs: CheckBidi and CheckJoiners set to true and UseSTD3ASCIIRules, CheckHyphens, VerifyDnsLength, Transitional_Processing, and IgnoreInvalidPunycode all set to false.
 
 A domain for which UTS #46 records an error is rejected rather than converted as far as is possible, there being nothing a URL parser can do with a domain it may not use.
 

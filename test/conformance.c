@@ -9,8 +9,9 @@
 #include <idna.h>
 
 /**
- * Runs the converter against the test cases for verifying UTS #46
- * conformance, of which only those of nontransitional ToASCII apply.
+ * Runs the converters against the test cases for verifying UTS #46
+ * conformance, of which only those of ToUnicode and nontransitional ToASCII
+ * apply.
  *
  * https://www.unicode.org/Public/idna/latest/IdnaTestV2.txt
  */
@@ -167,6 +168,67 @@ has_status(const char *status) {
   return false;
 }
 
+typedef int (*convert_t)(utf8_string_view_t domain, utf8_string_t *result);
+
+// Runs a single conversion of a test case, which is expected to fail if
+// `status` holds a status code and to give `expected` otherwise.
+static void
+run(const utf8_string_t *input, convert_t convert, const char *expected, const char *status, size_t *tested, size_t *skipped, size_t *failed) {
+  utf8_string_t want, actual;
+
+  utf8_string_init(&want);
+  utf8_string_init(&actual);
+
+  if (unescape(expected, &want)) {
+    int err = convert(utf8_string_view(input), &actual);
+
+    bool ok;
+
+    if (has_status(status)) {
+      ok = err != 0;
+    } else {
+      ok = err == 0 && utf8_string_compare(&actual, &want) == 0;
+    }
+
+    // Converting a domain is idempotent, so converting the result again must
+    // leave it unchanged.
+    if (err == 0) {
+      utf8_string_t again;
+      utf8_string_init(&again);
+
+      assert(convert(utf8_string_view(&actual), &again) == 0);
+      assert(utf8_string_compare(&again, &actual) == 0);
+
+      utf8_string_destroy(&again);
+    }
+
+    if (!ok) {
+      (*failed)++;
+
+      printf(
+        "  %.*s: expected %s%.*s%s, got %s%.*s%s\n",
+        (int) input->len,
+        input->data,
+        has_status(status) ? "failure (" : "",
+        (int) want.len,
+        want.data,
+        has_status(status) ? ")" : "",
+        err != 0 ? "failure (" : "",
+        (int) actual.len,
+        actual.data,
+        err != 0 ? ")" : ""
+      );
+    }
+
+    (*tested)++;
+  } else {
+    (*skipped)++;
+  }
+
+  utf8_string_destroy(&want);
+  utf8_string_destroy(&actual);
+}
+
 int
 main(int argc, char *argv[]) {
   assert(argc == 2);
@@ -210,62 +272,20 @@ main(int argc, char *argv[]) {
     const char *source = columns[0];
     const char *to_unicode = inherit(columns[1], source);
     const char *to_ascii = inherit(columns[3], to_unicode);
-    const char *status = inherit(columns[4], columns[2]);
+    const char *to_unicode_status = columns[2];
+    const char *to_ascii_status = inherit(columns[4], columns[2]);
 
-    utf8_string_t input, expected, actual;
-
+    utf8_string_t input;
     utf8_string_init(&input);
-    utf8_string_init(&expected);
-    utf8_string_init(&actual);
 
-    if (unescape(source, &input) && unescape(to_ascii, &expected)) {
-      int err = idna_url_to_ascii(utf8_string_view(&input), &actual);
-
-      bool ok;
-
-      if (has_status(status)) {
-        ok = err != 0;
-      } else {
-        ok = err == 0 && utf8_string_compare(&actual, &expected) == 0;
-      }
-
-      // Converting a domain is idempotent, so converting the result again must
-      // leave it unchanged.
-      if (err == 0) {
-        utf8_string_t again;
-        utf8_string_init(&again);
-
-        assert(idna_url_to_ascii(utf8_string_view(&actual), &again) == 0);
-        assert(utf8_string_compare(&again, &actual) == 0);
-
-        utf8_string_destroy(&again);
-      }
-
-      if (!ok) {
-        failed++;
-
-        printf(
-          "  %s: expected %s%.*s%s, got %s%.*s%s\n",
-          source,
-          has_status(status) ? "failure (" : "",
-          (int) expected.len,
-          expected.data,
-          has_status(status) ? ")" : "",
-          err != 0 ? "failure (" : "",
-          (int) actual.len,
-          actual.data,
-          err != 0 ? ")" : ""
-        );
-      }
-
-      tested++;
+    if (unescape(source, &input)) {
+      run(&input, idna_url_to_ascii, to_ascii, to_ascii_status, &tested, &skipped, &failed);
+      run(&input, idna_url_to_unicode, to_unicode, to_unicode_status, &tested, &skipped, &failed);
     } else {
-      skipped++;
+      skipped += 2;
     }
 
     utf8_string_destroy(&input);
-    utf8_string_destroy(&expected);
-    utf8_string_destroy(&actual);
   }
 
   fclose(file);

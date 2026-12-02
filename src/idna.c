@@ -366,21 +366,63 @@ idna__is_valid_label(const utf32_t *label, size_t len) {
   return true;
 }
 
-int
-idna_url_to_ascii(utf8_string_view_t input, utf8_string_t *result) {
+/**
+ * A domain as it is processed. Mapping and normalizing it leaves it in
+ * `normalized`, and decoding its Punycode labels, if it has any, leaves it in
+ * `converted`. `data` and `len` refer to whichever of the two holds the domain
+ * once processed.
+ */
+typedef struct {
+  utf32_string_t decoded;
+  utf32_string_t normalized;
+  utf32_string_t converted;
+  utf32_string_t label;
+
+  const utf32_t *data;
+  size_t len;
+} idna__domain_t;
+
+static inline void
+idna__domain_init(idna__domain_t *domain) {
+  utf32_string_init(&domain->decoded);
+  utf32_string_init(&domain->normalized);
+  utf32_string_init(&domain->converted);
+  utf32_string_init(&domain->label);
+
+  domain->data = NULL;
+  domain->len = 0;
+}
+
+static inline void
+idna__domain_destroy(idna__domain_t *domain) {
+  utf32_string_destroy(&domain->decoded);
+  utf32_string_destroy(&domain->normalized);
+  utf32_string_destroy(&domain->converted);
+  utf32_string_destroy(&domain->label);
+}
+
+/**
+ * Processes a domain and verifies it against the validity criteria, which is
+ * what ToASCII and ToUnicode have in common.
+ *
+ * Returns 0 on success and -1 if an error is recorded or memory could not be
+ * allocated.
+ *
+ * https://www.unicode.org/reports/tr46/#Processing
+ */
+static int
+idna__process(utf8_string_view_t input, idna__domain_t *domain) {
   int err;
 
-  utf32_string_t decoded, normalized, converted, label;
-
-  utf32_string_init(&decoded);
-  utf32_string_init(&normalized);
-  utf32_string_init(&converted);
-  utf32_string_init(&label);
+  utf32_string_t *decoded = &domain->decoded;
+  utf32_string_t *normalized = &domain->normalized;
+  utf32_string_t *converted = &domain->converted;
+  utf32_string_t *label = &domain->label;
 
   bool bidi = false;
 
-  err = utf32_string_reserve(&decoded, utf32_length_from_utf8(input.data, input.len));
-  if (err < 0) goto err;
+  err = utf32_string_reserve(decoded, utf32_length_from_utf8(input.data, input.len));
+  if (err < 0) return err;
 
   // The decoder both validates and converts in a single pass, stopping short
   // and reporting a length of zero the moment it meets an ill-formed byte
@@ -389,9 +431,9 @@ idna_url_to_ascii(utf8_string_view_t input, utf8_string_t *result) {
   // the input separately beforehand would be a wasted pass over it, and a
   // domain that carries a genuine U+FFFD from an earlier lossy decode is still
   // rejected, that code point being disallowed by the validity criteria.
-  decoded.len = utf8_convert_to_utf32(input.data, input.len, decoded.data);
+  decoded->len = utf8_convert_to_utf32(input.data, input.len, decoded->data);
 
-  if (decoded.len == 0 && input.len != 0) goto err;
+  if (decoded->len == 0 && input.len != 0) return -1;
 
   // Mapping and decomposing rarely lengthen a domain, so the normalized domain
   // tends to end up close to the decoded one in size. Reserving that much up
@@ -399,21 +441,21 @@ idna_url_to_ascii(utf8_string_view_t input, utf8_string_t *result) {
   // decomposes into more code points than it started with, rather than letting
   // it double its way there a code point at a time. A domain that does lengthen
   // grows the buffer the rest of the way as it goes.
-  err = utf32_string_reserve(&normalized, decoded.len);
-  if (err < 0) goto err;
+  err = utf32_string_reserve(normalized, decoded->len);
+  if (err < 0) return err;
 
   // 1. Map each code point according to its status in the IDNA mapping table and
   //    2. normalize the domain to Unicode Normalization Form C, decomposing as
   //    the mapping goes so that the two steps take a single pass.
-  for (size_t i = 0; i < decoded.len; i++) {
+  for (size_t i = 0; i < decoded->len; i++) {
     const utf32_t *mapping;
     size_t mapping_len;
 
-    switch (idna__status(decoded.data[i], &mapping, &mapping_len)) {
+    switch (idna__status(decoded->data[i], &mapping, &mapping_len)) {
     case idna__status_mapped:
       for (size_t j = 0; j < mapping_len; j++) {
-        err = idna__decompose(mapping[j], &normalized);
-        if (err < 0) goto err;
+        err = idna__decompose(mapping[j], normalized);
+        if (err < 0) return err;
       }
       break;
 
@@ -421,12 +463,12 @@ idna_url_to_ascii(utf8_string_view_t input, utf8_string_t *result) {
       break;
 
     // A disallowed code point is left in place for the validity criteria to
-    // reject once the domain has been mapped and normalized.
+    // reject once the domain has been mapped and normalized->
     case idna__status_valid:
     case idna__status_disallowed:
     default:
-      err = idna__decompose(decoded.data[i], &normalized);
-      if (err < 0) goto err;
+      err = idna__decompose(decoded->data[i], normalized);
+      if (err < 0) return err;
       break;
     }
   }
@@ -438,34 +480,31 @@ idna_url_to_ascii(utf8_string_view_t input, utf8_string_t *result) {
   // input decodes to a single code point, so the decoded length matching the
   // input length is exactly the condition under which recomposition is a no-op
   // and may be skipped, which also spares the whole-domain pass a Punycode
-  // label makes over ASCII that only decodes to Unicode later, label by label.
-  if (decoded.len != input.len) {
-    normalized.len = normalize_recompose(normalized.data, normalized.len);
+  // label makes over ASCII that only decodes to Unicode later, label by label->
+  if (decoded->len != input.len) {
+    normalized->len = normalize_recompose(normalized->data, normalized->len);
   }
 
   // The converted domain differs from the normalized one only in its Punycode
   // labels, which are decoded back to Unicode. A domain with no such label is
   // therefore already its own converted form, and every label is checked
   // against the validity criteria where it stands, without a second buffer.
-  const utf32_t *domain;
-  size_t domain_len;
-
   // 3. Break the domain into labels at U+002E ( . ) FULL STOP and verify that
   //    each label meets the validity criteria. A Punycode label cannot be
   //    validated until it has been decoded, so meeting one sends the whole
   //    domain down the rebuild path below.
-  for (size_t i = 0, start = 0; i <= normalized.len; i++) {
-    if (i != normalized.len && normalized.data[i] != '.') continue;
+  for (size_t i = 0, start = 0; i <= normalized->len; i++) {
+    if (i != normalized->len && normalized->data[i] != '.') continue;
 
-    if (idna__has_ace_prefix(&normalized.data[start], i - start)) goto rebuild;
+    if (idna__has_ace_prefix(&normalized->data[start], i - start)) goto rebuild;
 
-    if (!idna__is_valid_label(&normalized.data[start], i - start)) goto err;
+    if (!idna__is_valid_label(&normalized->data[start], i - start)) return -1;
 
     start = i + 1;
   }
 
-  domain = normalized.data;
-  domain_len = normalized.len;
+  domain->data = normalized->data;
+  domain->len = normalized->len;
 
   goto validated;
 
@@ -475,28 +514,28 @@ rebuild:
   // what normalizing a decoded label adds, which reserves its own room. This
   // covers the common case in a single allocation rather than growing the
   // buffer label by label.
-  err = utf32_string_reserve(&converted, normalized.len);
-  if (err < 0) goto err;
+  err = utf32_string_reserve(converted, normalized->len);
+  if (err < 0) return err;
 
   // 4. Convert every label that is Punycode encoded back to Unicode, verifying
   //    each label against the validity criteria as before.
-  for (size_t i = 0, start = 0; i <= normalized.len; i++) {
-    if (i != normalized.len && normalized.data[i] != '.') continue;
+  for (size_t i = 0, start = 0; i <= normalized->len; i++) {
+    if (i != normalized->len && normalized->data[i] != '.') continue;
 
     if (start > 0) {
-      err = utf32_string_append_character(&converted, '.');
-      if (err < 0) goto err;
+      err = utf32_string_append_character(converted, '.');
+      if (err < 0) return err;
     }
 
-    size_t offset = converted.len;
+    size_t offset = converted->len;
 
-    if (idna__has_ace_prefix(&normalized.data[start], i - start)) {
+    if (idna__has_ace_prefix(&normalized->data[start], i - start)) {
       // A Punycode encoded label may not contain a non-ASCII code point.
-      if (!idna__is_ascii(&normalized.data[start], i - start)) goto err;
+      if (!idna__is_ascii(&normalized->data[start], i - start)) return -1;
 
       size_t encoded_len = i - start - IDNA_ACE_PREFIX_LEN;
 
-      utf32_string_clear(&label);
+      utf32_string_clear(label);
 
       // The decoder needs room for the most that the label could decode to, being
       // as many code points as it was encoded from. That is more than it usually
@@ -509,10 +548,10 @@ rebuild:
       utf32_t *decoded_label = buf;
 
       if (encoded_len > sizeof(buf) / sizeof(utf32_t)) {
-        err = utf32_string_reserve(&label, utf32_max_length_from_punycode(encoded_len));
-        if (err < 0) goto err;
+        err = utf32_string_reserve(label, utf32_max_length_from_punycode(encoded_len));
+        if (err < 0) return err;
 
-        decoded_label = label.data;
+        decoded_label = label->data;
       }
 
       size_t decoded_len;
@@ -520,60 +559,60 @@ rebuild:
       // The basic code points of the label are handed to the decoder as they
       // already stand, rather than narrowed to bytes first.
       err = punycode_decode_utf32(
-        &normalized.data[start + IDNA_ACE_PREFIX_LEN],
+        &normalized->data[start + IDNA_ACE_PREFIX_LEN],
         encoded_len,
         decoded_label,
         &decoded_len
       );
-      if (err < 0) goto err;
+      if (err < 0) return err;
 
       if (decoded_label == buf) {
         // Now that the length is known, only that much of the buffer above is
         // taken, which is what keeps a label of a usual length within it.
-        err = utf32_string_append_literal(&label, buf, decoded_len);
-        if (err < 0) goto err;
+        err = utf32_string_append_literal(label, buf, decoded_len);
+        if (err < 0) return err;
       } else {
-        label.len = decoded_len;
+        label->len = decoded_len;
       }
 
       // A label that decodes to nothing, or to nothing but ASCII, had no
       // business being Punycode encoded to begin with.
-      if (label.len == 0 || idna__is_ascii(label.data, label.len)) goto err;
+      if (label->len == 0 || idna__is_ascii(label->data, label->len)) return -1;
 
       // The first of the validity criteria: the label must be in Normalization
       // Form C. Normalizing it is at the same time how it joins the converted
       // domain, the two being one and the same if it was already normalized.
-      size_t bound = normalize_max_length(label.len);
+      size_t bound = normalize_max_length(label->len);
 
-      if (bound == (size_t) -1 || bound > SIZE_MAX - converted.len) goto err;
+      if (bound == (size_t) -1 || bound > SIZE_MAX - converted->len) return -1;
 
-      err = utf32_string_reserve(&converted, converted.len + bound);
-      if (err < 0) goto err;
+      err = utf32_string_reserve(converted, converted->len + bound);
+      if (err < 0) return err;
 
-      converted.len += normalize_nfc(label.data, label.len, &converted.data[converted.len]);
+      converted->len += normalize_nfc(label->data, label->len, &converted->data[converted->len]);
 
-      if (converted.len - offset != label.len) goto err;
-      if (memcmp(&converted.data[offset], label.data, label.len * sizeof(utf32_t)) != 0) goto err;
+      if (converted->len - offset != label->len) return -1;
+      if (memcmp(&converted->data[offset], label->data, label->len * sizeof(utf32_t)) != 0) return -1;
     } else {
-      err = utf32_string_append_literal(&converted, &normalized.data[start], i - start);
-      if (err < 0) goto err;
+      err = utf32_string_append_literal(converted, &normalized->data[start], i - start);
+      if (err < 0) return err;
     }
 
-    if (!idna__is_valid_label(&converted.data[offset], converted.len - offset)) goto err;
+    if (!idna__is_valid_label(&converted->data[offset], converted->len - offset)) return -1;
 
     start = i + 1;
   }
 
-  domain = converted.data;
-  domain_len = converted.len;
+  domain->data = converted->data;
+  domain->len = converted->len;
 
 validated:
   // A Bidi domain name is a domain name containing at least one character with
   // Bidi_Class R, AL, or AN.
-  for (size_t i = 0; i < domain_len && !bidi; i++) {
-    if (domain[i] < IDNA_FIRST_RTL) continue;
+  for (size_t i = 0; i < domain->len && !bidi; i++) {
+    if (domain->data[i] < IDNA_FIRST_RTL) continue;
 
-    switch (idna__bidi_class(domain[i])) {
+    switch (idna__bidi_class(domain->data[i])) {
     case idna__bidi_class_r:
     case idna__bidi_class_al:
     case idna__bidi_class_an:
@@ -588,14 +627,27 @@ validated:
   // The last of the validity criteria, which only the labels of a Bidi domain
   // name are subject to.
   if (bidi) {
-    for (size_t i = 0, start = 0; i <= domain_len; i++) {
-      if (i != domain_len && domain[i] != '.') continue;
+    for (size_t i = 0, start = 0; i <= domain->len; i++) {
+      if (i != domain->len && domain->data[i] != '.') continue;
 
-      if (!idna__check_bidi(&domain[start], i - start)) goto err;
+      if (!idna__check_bidi(&domain->data[start], i - start)) return -1;
 
       start = i + 1;
     }
   }
+
+  return 0;
+}
+
+int
+idna_url_to_ascii(utf8_string_view_t input, utf8_string_t *result) {
+  int err;
+
+  idna__domain_t domain;
+  idna__domain_init(&domain);
+
+  err = idna__process(input, &domain);
+  if (err < 0) goto done;
 
   // A domain of nothing but ASCII is emitted unchanged, one byte per code
   // point, so its result is exactly its own length and is reserved up front to
@@ -604,49 +656,52 @@ validated:
   // reserving the length here as well would only allocate twice. The test costs
   // a scan of the domain but stops at the first non-ASCII code point, so it is
   // cheap for the very domains it declines to reserve for.
-  if (idna__is_ascii(domain, domain_len)) {
-    err = utf8_string_reserve(result, result->len + domain_len);
-    if (err < 0) goto err;
+  if (idna__is_ascii(domain.data, domain.len)) {
+    err = utf8_string_reserve(result, result->len + domain.len);
+    if (err < 0) goto done;
   }
 
   // ToASCII step 3: convert every label with non-ASCII characters into Punycode
   // and prefix it by "xn--". Step 4, verifying the DNS length restrictions, is
   // skipped as VerifyDnsLength is false.
-  for (size_t i = 0, start = 0; i <= domain_len; i++) {
-    if (i != domain_len && domain[i] != '.') continue;
+  for (size_t i = 0, start = 0; i <= domain.len; i++) {
+    if (i != domain.len && domain.data[i] != '.') continue;
 
     if (start > 0) {
       err = utf8_string_append_character(result, '.');
-      if (err < 0) goto err;
+      if (err < 0) goto done;
     }
 
-    if (idna__is_ascii(&domain[start], i - start)) {
+    if (idna__is_ascii(&domain.data[start], i - start)) {
       // Every code point of an ASCII label is a single byte, so the whole run
       // is appended at once rather than a byte at a time, each of which would
       // otherwise reserve room for and store one byte on its own.
       err = utf8_string_reserve(result, result->len + (i - start));
-      if (err < 0) goto err;
+      if (err < 0) goto done;
 
       for (size_t j = start; j < i; j++) {
-        result->data[result->len++] = (utf8_t) domain[j];
+        result->data[result->len++] = (utf8_t) domain.data[j];
       }
     } else {
       err = utf8_string_append_literal(result, (utf8_t *) IDNA_ACE_PREFIX, IDNA_ACE_PREFIX_LEN);
-      if (err < 0) goto err;
+      if (err < 0) goto done;
 
       size_t bound = punycode_max_length_from_utf32(i - start);
 
-      if (bound == (size_t) -1 || bound > SIZE_MAX - result->len) goto err;
+      if (bound == (size_t) -1 || bound > SIZE_MAX - result->len) {
+        err = -1;
+        goto done;
+      }
 
       // The label is encoded straight into the result, which is grown to the most
       // that encoding it could call for beforehand.
       err = utf8_string_reserve(result, result->len + bound);
-      if (err < 0) goto err;
+      if (err < 0) goto done;
 
       size_t encoded_len;
 
-      err = punycode_encode_utf8(&domain[start], i - start, &result->data[result->len], &encoded_len);
-      if (err < 0) goto err;
+      err = punycode_encode_utf8(&domain.data[start], i - start, &result->data[result->len], &encoded_len);
+      if (err < 0) goto done;
 
       result->len += encoded_len;
     }
@@ -656,16 +711,29 @@ validated:
 
   err = 0;
 
-  goto done;
+done:
+  idna__domain_destroy(&domain);
 
-err:
-  err = -1;
+  return err;
+}
+
+int
+idna_url_to_unicode(utf8_string_view_t input, utf8_string_t *result) {
+  int err;
+
+  idna__domain_t domain;
+  idna__domain_init(&domain);
+
+  err = idna__process(input, &domain);
+  if (err < 0) goto done;
+
+  err = utf8_string_reserve(result, result->len + utf8_length_from_utf32(domain.data, domain.len));
+  if (err < 0) goto done;
+
+  result->len += utf32_convert_to_utf8(domain.data, domain.len, &result->data[result->len]);
 
 done:
-  utf32_string_destroy(&decoded);
-  utf32_string_destroy(&normalized);
-  utf32_string_destroy(&converted);
-  utf32_string_destroy(&label);
+  idna__domain_destroy(&domain);
 
   return err;
 }
